@@ -253,6 +253,21 @@ impl BbfBuilder {
             dedupe_map.insert(hash128, idx as u64);
         }
 
+        // Reconstruct original hashes from metadata if any
+        for meta in &existing_metadata {
+            let parse_meta = || -> Option<(u128, u64)> {
+                let key = reader.get_string(meta.key_offset).ok()?;
+                let idx_str = key.strip_prefix("oh_")?;
+                let idx = idx_str.parse::<u64>().ok()?;
+                let val_str = reader.get_string(meta.value_offset).ok()?;
+                let orig_hash = u128::from_str_radix(val_str, 16).ok()?;
+                Some((orig_hash, idx))
+            };
+            if let Some((orig_hash, idx)) = parse_meta() {
+                dedupe_map.insert(orig_hash, idx);
+            }
+        }
+
         std::mem::drop(reader);
 
         let mut file = OpenOptions::new()
@@ -387,9 +402,24 @@ impl BbfBuilder {
             referenced_assets.insert(page.asset_index);
         }
 
+        let mut old_idx_to_orig_hash = HashMap::new();
+        for (&orig_hash, &idx) in &self.dedupe_map {
+            old_idx_to_orig_hash.insert(idx, orig_hash);
+        }
+
+        // Remove all old "oh_" metadata entries
+        self.metadata.retain(|meta| {
+            if let Some(key) = self.string_map.iter().find(|&(_, &off)| off == meta.key_offset).map(|(s, _)| s.as_str()) {
+                !key.starts_with("oh_")
+            } else {
+                true
+            }
+        });
+
         let mut asset_map = HashMap::new();
         let mut new_assets = Vec::new();
         let mut new_dedupe_map = HashMap::new();
+        let mut new_oh_metadata = Vec::new();
 
         for (old_idx, asset) in self.assets.iter().enumerate() {
             let old_idx_u64 = old_idx as u64;
@@ -398,13 +428,26 @@ impl BbfBuilder {
                 asset_map.insert(old_idx_u64, new_idx_u64);
                 new_assets.push(*asset);
 
-                let hash128 = (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64);
-                new_dedupe_map.insert(hash128, new_idx_u64);
+                let orig_hash = old_idx_to_orig_hash.get(&old_idx_u64).copied().unwrap_or_else(|| {
+                    (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64)
+                });
+                new_dedupe_map.insert(orig_hash, new_idx_u64);
+
+                let processed_hash = (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64);
+                if orig_hash != processed_hash {
+                    new_oh_metadata.push((new_idx_u64, orig_hash));
+                }
             }
         }
 
         self.assets = new_assets;
         self.dedupe_map = new_dedupe_map;
+
+        for (new_idx, orig_hash) in new_oh_metadata {
+            let key = format!("oh_{}", new_idx);
+            let val = format!("{:032x}", orig_hash);
+            self.add_metadata(&key, &val, None);
+        }
 
         for page in &mut self.pages {
             let asset_idx = page.asset_index;
@@ -655,6 +698,13 @@ impl BbfBuilder {
             let idx = self.assets.len() as u64;
             self.assets.push(asset);
             self.dedupe_map.insert(hash_128, idx);
+
+            // Store original hash in metadata if image was processed (differing hashes)
+            if hash_128 != processed_hash_128 {
+                let key = format!("oh_{}", idx);
+                let val = format!("{:032x}", hash_128);
+                self.add_metadata(&key, &val, None);
+            }
             idx
         };
 
@@ -1486,6 +1536,46 @@ mod tests {
             let height = img.height();
             assert!(height > 650 && height < 750);
             
+            assert!(reader.verify_integrity().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_deduplication_on_append_processed() {
+        let temp_output = NamedTempFile::new().unwrap();
+        let original_image = create_valid_test_image(100, 100, image::ImageFormat::Png);
+
+        let options = ImageProcessingOptions {
+            target_width: Some(50),
+            compression: Some(CompressionOptions {
+                format: OutputFormat::Webp,
+                quality: 80,
+            }),
+        };
+
+        // 1. Create a BBF, add the image as Page 0 (processed)
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
+            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder.finalize().unwrap();
+        }
+
+        // 2. Open in append mode and add the EXACT SAME image as Page 1 (processed)
+        {
+            let mut builder = BbfBuilder::open_append(temp_output.path()).unwrap();
+            
+            // Deduplication MUST detect that this image is a duplicate and reuse the existing asset!
+            builder.add_page_processed(original_image.path(), 1, 0, &options).unwrap();
+            
+            assert!(builder.asset_count() == 1); // Asset count should still be 1 (deduplicated!)
+            builder.finalize().unwrap();
+        }
+
+        // 3. Verify
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            assert!(reader.page_count() == 2);
+            assert!(reader.asset_count() == 1);
             assert!(reader.verify_integrity().unwrap());
         }
     }
