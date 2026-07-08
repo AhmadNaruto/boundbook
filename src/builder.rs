@@ -1,6 +1,6 @@
 use {
     crate::prelude::*,
-    hashbrown::HashMap,
+    hashbrown::{HashMap, HashSet},
     std::{
         fs::{File, OpenOptions},
         io::{BufWriter, Seek, Write},
@@ -249,6 +249,141 @@ impl BbfBuilder {
             ream_value: header.ream_size,
             header_flags: header.flags,
         })
+    }
+
+    /// removes a section and all its pages from the builder state
+    ///
+    /// recursively deletes the section, any of its child sections, and all pages associated
+    /// with them. adjusts the indices of subsequent sections and pages, and cleans up any
+    /// unused assets that are no longer referenced by any pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `title` - title of the section to remove
+    ///
+    /// # Returns
+    ///
+    /// `Ok(true)` if the section was found and removed, `Ok(false)` if not found
+    ///
+    /// # Errors
+    ///
+    /// returns an error if index calculations overflow
+    pub fn remove_section(&mut self, title: &str) -> Result<bool> {
+        let title_offset = match self.string_map.get(title) {
+            Some(&offset) => offset,
+            None => return Ok(false),
+        };
+
+        let target_idx = match self.sections.iter().position(|s| s.section_title_offset == title_offset) {
+            Some(idx) => idx,
+            None => return Ok(false),
+        };
+
+        let mut sections_to_delete = vec![target_idx];
+        let mut i = 0;
+        while i < sections_to_delete.len() {
+            let parent_idx = sections_to_delete[i];
+            let parent_title_offset = self.sections[parent_idx].section_title_offset;
+            
+            for (idx, sec) in self.sections.iter().enumerate() {
+                if sec.section_parent_offset == parent_title_offset && !sections_to_delete.contains(&idx) {
+                    sections_to_delete.push(idx);
+                }
+            }
+            i = i.checked_add(1).ok_or_else(|| BbfError::IntegerOverflow {
+                description: "section deletion iteration overflow".into(),
+            })?;
+        }
+
+        let deleted_title_offsets: Vec<u64> = sections_to_delete.iter()
+            .map(|&idx| self.sections[idx].section_title_offset)
+            .collect();
+
+        let mut pages_to_remove = Vec::new();
+        for &sec_idx in &sections_to_delete {
+            let sec = self.sections[sec_idx];
+            let start_page = sec.section_start_index;
+            
+            let mut end_page = self.pages.len() as u64;
+            for other_sec in &self.sections {
+                if other_sec.section_start_index > start_page && other_sec.section_start_index < end_page {
+                    end_page = other_sec.section_start_index;
+                }
+            }
+            
+            if start_page < end_page {
+                let mut p = start_page;
+                while p < end_page {
+                    if !pages_to_remove.contains(&p) {
+                        pages_to_remove.push(p);
+                    }
+                    p = p.checked_add(1).ok_or_else(|| BbfError::IntegerOverflow {
+                        description: "page removal indexing overflow".into(),
+                    })?;
+                }
+            }
+        }
+
+        sections_to_delete.sort_unstable_by(|a, b| b.cmp(a));
+        pages_to_remove.sort_unstable_by(|a, b| b.cmp(a));
+
+        for &p_idx in &pages_to_remove {
+            self.pages.remove(p_idx as usize);
+        }
+
+        for &sec_idx in &sections_to_delete {
+            self.sections.remove(sec_idx);
+        }
+
+        for sec in &mut self.sections {
+            let mut decrement: u64 = 0;
+            for &p_idx in &pages_to_remove {
+                if p_idx < sec.section_start_index {
+                    decrement = decrement.checked_add(1).ok_or_else(|| BbfError::IntegerOverflow {
+                        description: "section offset adjustment overflow".into(),
+                    })?;
+                }
+            }
+            sec.section_start_index = sec.section_start_index.saturating_sub(decrement);
+        }
+
+        self.metadata.retain(|meta| {
+            let parent_off = meta.parent_offset;
+            !deleted_title_offsets.contains(&parent_off)
+        });
+
+        let mut referenced_assets = HashSet::new();
+        for page in &self.pages {
+            referenced_assets.insert(page.asset_index);
+        }
+
+        let mut asset_map = HashMap::new();
+        let mut new_assets = Vec::new();
+        let mut new_dedupe_map = HashMap::new();
+
+        for (old_idx, asset) in self.assets.iter().enumerate() {
+            let old_idx_u64 = old_idx as u64;
+            if referenced_assets.contains(&old_idx_u64) {
+                let new_idx_u64 = new_assets.len() as u64;
+                asset_map.insert(old_idx_u64, new_idx_u64);
+                new_assets.push(*asset);
+
+                let hash128 = (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64);
+                new_dedupe_map.insert(hash128, new_idx_u64);
+            }
+        }
+
+        self.assets = new_assets;
+        self.dedupe_map = new_dedupe_map;
+
+        for page in &mut self.pages {
+            let asset_idx = page.asset_index;
+            if let Some(&new_idx) = asset_map.get(&asset_idx) {
+                page.asset_index = new_idx;
+            }
+        }
+
+        Ok(true)
     }
 
     /// writes a struct directly to the buffered writer as raw bytes
@@ -764,6 +899,62 @@ mod tests {
             assert!(metadata.len() == 1);
             assert!(reader.get_string(metadata[0].key_offset).unwrap() == "Title");
             assert!(reader.get_string(metadata[0].value_offset).unwrap() == "Test Manga");
+
+            assert!(reader.verify_integrity().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_builder_remove_section() {
+        let temp_output = NamedTempFile::new().unwrap();
+        let test_image1 = create_test_image("png", 1024);
+        let test_image2 = create_test_image("png", 2048);
+        let test_image3 = create_test_image("png", 3072);
+
+        // Step 1: Create a book with 3 pages in 3 chapters
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
+            builder.add_page(test_image1.path(), 0, 0).unwrap();
+            builder.add_section("Chapter 1", 0, None);
+            builder.add_page(test_image2.path(), 1, 1).unwrap();
+            builder.add_section("Chapter 2", 1, None);
+            builder.add_page(test_image3.path(), 2, 2).unwrap();
+            builder.add_section("Chapter 3", 2, None);
+            builder.finalize().unwrap();
+        }
+
+        // Step 2: Open in append mode and remove Chapter 2
+        {
+            let mut builder = BbfBuilder::open_append(temp_output.path()).unwrap();
+            assert!(builder.page_count() == 3);
+            assert!(builder.section_count() == 3);
+
+            let removed = builder.remove_section("Chapter 2").unwrap();
+            assert!(removed);
+
+            // Should now have 2 pages and 2 sections (Chapter 1 and Chapter 3)
+            assert!(builder.page_count() == 2);
+            assert!(builder.section_count() == 2);
+
+            // Check that Chapter 3 start index shifted from 2 to 1 (since 1 page was removed before it)
+            let start_idx = builder.sections[1].section_start_index;
+            assert!(start_idx == 1);
+
+            builder.finalize().unwrap();
+        }
+
+        // Step 3: Read back and verify
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            assert!(reader.page_count() == 2);
+            assert!(reader.asset_count() == 2); // The unused asset should be garbage-collected!
+
+            let sections = reader.sections().unwrap();
+            assert!(sections.len() == 2);
+            assert!(reader.get_string(sections[0].section_title_offset).unwrap() == "Chapter 1");
+            assert!(reader.get_string(sections[1].section_title_offset).unwrap() == "Chapter 3");
+            let start_idx = sections[1].section_start_index;
+            assert!(start_idx == 1);
 
             assert!(reader.verify_integrity().unwrap());
         }
