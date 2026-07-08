@@ -788,7 +788,7 @@ impl BbfBuilder {
                 std::num::NonZeroU32::new(height).ok_or_else(|| BbfError::Other {
                     message: "Invalid original image height".into(),
                 })?,
-                dyn_img.to_rgba8().into_raw(),
+                dyn_img.into_rgba8().into_raw(),
                 fast_image_resize::PixelType::U8x4,
             )
             .map_err(|e| BbfError::Other {
@@ -818,7 +818,7 @@ impl BbfBuilder {
             (dst_img.into_vec(), target_w, target_h)
         } else {
             // No resize requested, keep original pixels as RGBA8
-            (dyn_img.to_rgba8().into_raw(), width, height)
+            (dyn_img.into_rgba8().into_raw(), width, height)
         };
 
         // 3. Compress / Encode the image
