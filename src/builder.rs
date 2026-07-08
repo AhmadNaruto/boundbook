@@ -1497,12 +1497,10 @@ mod tests {
     #[test]
     fn test_real_image_resize_and_compress() {
         let temp_output = NamedTempFile::new().unwrap();
-        let real_image_path = "/data/data/com.termux/files/home/.gemini/antigravity-cli/brain/f6844d04-14fb-4407-a5c3-9d42e3828cd2/test_manga_1783527619713.jpg";
+        let real_image_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test_manga.jpg");
 
-        // Check if the file exists before running the test (to avoid failure if file gets cleaned up)
-        if !std::path::Path::new(real_image_path).exists() {
-            return;
-        }
+        // Assert that the image file exists
+        assert!(std::path::Path::new(real_image_path).exists(), "Real image fixture not found");
 
         // 1. Build a BBF by resizing the real image to width 400 and compressing to Webp (quality 85)
         {
