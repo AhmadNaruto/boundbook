@@ -1,54 +1,31 @@
-use {miette::Diagnostic, thiserror::Error};
+use thiserror::Error;
 
 /// Errors that can occur during BBF file operations
 ///
 /// Represents all possible error conditions when reading, writing, or validating BBF files.
-/// Uses thiserror for automatic error trait implementations and miette for rich diagnostics.
-#[derive(Debug, Error, Diagnostic)]
+/// Uses thiserror for automatic error trait implementations.
+#[derive(Debug, Error)]
 pub enum BbfError {
     /// I/O operation failed
     ///
     /// Wraps standard io errors from file operations
     #[error("I/O error: {0}")]
-    #[diagnostic(
-        code(boundbook::io_error),
-        help("Check file permissions and ensure the path exists")
-    )]
     Io(#[from] std::io::Error),
 
     /// File doesn't have the BBF3 magic number
     ///
     /// Indicates the file is not a valid BBF format file
     #[error("Invalid magic number (expected BBF3)")]
-    #[diagnostic(
-        code(boundbook::invalid_magic),
-        help("This file is not a valid BBF3 file. Ensure you're opening the correct file format."),
-        url("https://docs.rs/your-crate/latest/your-crate/format.html#magic-number")
-    )]
     InvalidMagic,
-
 
     /// File is too small to contain a valid BBF structure
     ///
     /// File must be at least large enough for header and footer
     #[error("File too small to be a valid BBF file")]
-    #[diagnostic(
-        code(boundbook::file_too_small),
-        help(
-            "BBF files require a minimum size for header and footer. The file may be truncated or corrupted."
-        ),
-        severity(Error)
-    )]
     FileTooSmall,
 
     /// An offset value points outside the file bounds
     #[error("Invalid offset: {description}")]
-    #[diagnostic(
-        code(boundbook::invalid_offset),
-        help(
-            "The file structure references data beyond the file boundaries. The file may be corrupted."
-        )
-    )]
     InvalidOffset {
         /// a description of which offset is invalid
         description: String,
@@ -58,36 +35,16 @@ pub enum BbfError {
     ///
     /// Indicates file corruption or tampering
     #[error("Hash mismatch detected - file may be corrupted")]
-    #[diagnostic(
-        code(boundbook::hash_mismatch),
-        help(
-            "The file's integrity check failed. This could indicate corruption or tampering. Try re-downloading or restoring from backup."
-        ),
-        severity(Error)
-    )]
     HashMismatch,
 
     /// String pool contains invalid UTF-8 sequences
     ///
     /// All strings in the pool must be valid UTF-8
     #[error("Invalid UTF-8 in string pool")]
-    #[diagnostic(
-        code(boundbook::invalid_utf8),
-        help(
-            "The string pool contains invalid UTF-8 data. The file may be corrupted or created with incompatible encoding."
-        )
-    )]
     InvalidUtf8,
 
     /// Arithmetic operation resulted in integer overflow
     #[error("Integer overflow in calculation: {description}")]
-    #[diagnostic(
-        code(boundbook::integer_overflow),
-        help(
-            "A size or offset calculation overflowed. The file may contain invalid data or be maliciously crafted."
-        ),
-        severity(Error)
-    )]
     IntegerOverflow {
         /// a description of the error
         description: String,
@@ -95,13 +52,6 @@ pub enum BbfError {
 
     /// A reserved field contained non-zero value
     #[error("Reserved field validation failed: {description}")]
-    #[diagnostic(
-        code(boundbook::reserved_field_nonzero),
-        help(
-            "A reserved field contains non-zero data. This may indicate an incompatible file version or corruption."
-        ),
-        severity(Warning)
-    )]
     ReservedFieldNonZero {
         /// a description of the error
         description: String,
@@ -109,34 +59,19 @@ pub enum BbfError {
 
     /// Alignment exponent exceeds the maximum allowed value
     #[error("Alignment exponent {exponent} exceeds maximum allowed value of 16")]
-    #[diagnostic(
-        code(boundbook::alignment_too_large),
-        help(
-            "The alignment exponent must be between 0 and 16. Check the file format specification."
-        )
-    )]
     AlignmentTooLarge {
         /// the exponent that exceeded 16
         exponent: u8,
     },
 
-
     /// Buffered writer failed to flush
     ///
     /// Wraps errors when extracting inner file from BufWriter
     #[error("{0}")]
-    #[diagnostic(
-        code(boundbook::bufwriter_error),
-        help("Failed to flush buffered data to disk. Check available disk space and permissions.")
-    )]
     BufWriter(#[from] std::io::IntoInnerError<std::io::BufWriter<std::fs::File>>),
 
     /// Other miscellaneous error
     #[error("{message}")]
-    #[diagnostic(
-        code(boundbook::other),
-        help("An unexpected error occurred. Check the error message for details.")
-    )]
     Other {
         /// the error message
         message: String,
@@ -144,7 +79,7 @@ pub enum BbfError {
 
     /// A generic error
     #[error(transparent)]
-    Generic(#[from] Box<dyn std::error::Error>),
+    Generic(#[from] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<String> for BbfError {
@@ -153,19 +88,13 @@ impl From<String> for BbfError {
     }
 }
 
-impl From<miette::Report> for BbfError {
-    fn from(value: miette::Report) -> Self {
-        Self::Generic(value.into())
-    }
-}
-
 unsafe impl Send for BbfError {}
 unsafe impl Sync for BbfError {}
 
 /// Result type using BbfError
 ///
-/// Standard result type for all BBF operations, combining miette's Result with BbfError
-pub type Result<T> = miette::Result<T, BbfError>;
+/// Standard result type for all BBF operations
+pub type Result<T> = std::result::Result<T, BbfError>;
 
 #[cfg(test)]
 mod tests {
@@ -183,13 +112,6 @@ mod tests {
         let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
         let err = BbfError::from(io_err);
         assert!(matches!(err, BbfError::Io(_)));
-    }
-
-    #[test]
-    fn test_bbferror_from_miette_report() {
-        let report = miette::Report::msg("a miette report");
-        let err = BbfError::from(report);
-        assert!(matches!(err, BbfError::Generic(_)));
     }
 
     #[test]

@@ -18,7 +18,6 @@ crate-type = ["cdylib"]
 hashbrown = "0.16.1"
 macroni-n-cheese = "0.1.6"
 memmap2 = "0.9.9"
-miette = { version = "7.6.0", features = ["fancy"] }
 rayon = "1.11.0"
 thiserror = "2.0.18"
 xxhash-rust = { version = "0.8.15", features = ["xxh3", "xxh32", "xxh64"] }

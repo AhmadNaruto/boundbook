@@ -1,10 +1,8 @@
 use {
     crate::prelude::*,
-    miette::IntoDiagnostic,
     rayon::iter::{IntoParallelRefIterator, ParallelIterator},
     std::{
         fs::File,
-        io::{self, ErrorKind},
         path::Path,
     },
 };
@@ -55,12 +53,9 @@ impl BbfReader {
     /// because bounds are checked and structs are #[repr(c, packed)].
     #[macroni_n_cheese::mathinator2000]
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
-        let file = File::open(path)
-            .into_diagnostic()
-            .map_err(|e| io::Error::new(ErrorKind::NotFound, e))?;
+        let file = File::open(path)?;
         let mmap = unsafe {
             memmap2::Mmap::map(&file)
-                .into_diagnostic()
                 .map_err(|e| BbfError::Other {
                     message: format!("failed to mem-map the file: {}", e),
                 })?
@@ -72,8 +67,7 @@ impl BbfReader {
 
         let header: BbfHeader = unsafe {
             Self::read_struct(&mmap, 0)
-                .into_diagnostic()
-                .map_err(BbfError::from)?
+                ?
         };
 
         if &header.magic != MAGIC {
@@ -95,7 +89,7 @@ impl BbfReader {
         }
 
         let footer: BbfFooter =
-            unsafe { Self::read_struct(&mmap, header.footer_offset as usize).into_diagnostic()? };
+            unsafe { Self::read_struct(&mmap, header.footer_offset as usize)? };
 
         if footer.flags != 0 {
             eprintln!("Warning: BBF footer has nonzero flags");
@@ -200,7 +194,7 @@ impl BbfReader {
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "String pool offset + size overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         if start >= self.mmap.len() || pool_end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -214,7 +208,7 @@ impl BbfReader {
             .iter()
             .position(|&b| b == 0)
             .ok_or_else(|| BbfError::InvalidUtf8)
-            .into_diagnostic()?;
+            ?;
 
         std::str::from_utf8(&data[..str_end]).map_err(|_| BbfError::InvalidUtf8)
     }
@@ -247,7 +241,7 @@ impl BbfReader {
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Asset table offset + size overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -286,14 +280,14 @@ impl BbfReader {
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Page table size calculation overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         let end = offset
             .checked_add(size)
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Page table offset + size overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -332,7 +326,7 @@ impl BbfReader {
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Section table size calculation overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         let end = offset
             .checked_add(size)
@@ -377,14 +371,14 @@ impl BbfReader {
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Metadata table size calculation overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         let end = offset
             .checked_add(size)
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Metadata table offset + size overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -426,7 +420,7 @@ impl BbfReader {
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Asset offset + size overflow".into(),
             })
-            .into_diagnostic()?;
+            ?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -494,7 +488,7 @@ impl BbfReader {
             return Ok(false);
         }
 
-        let assets = self.assets().into_diagnostic()?;
+        let assets = self.assets()?;
         let all_valid = assets.par_iter().all(|asset| {
             if let Ok(data) = self.get_asset_data(asset) {
                 let hash_128 = BbfBuilder::calculate_hash_128(data);
@@ -528,7 +522,7 @@ impl BbfReader {
     /// - asset index is out of bounds
     /// - retrieving asset data fails
     pub fn verify_asset(&self, index: usize) -> Result<bool> {
-        let assets = self.assets().into_diagnostic()?;
+        let assets = self.assets()?;
         if index >= assets.len() {
             return Err(BbfError::InvalidOffset {
                 description: format!("Asset index {}", index),
@@ -536,7 +530,7 @@ impl BbfReader {
         }
 
         let asset = &assets[index];
-        let data = self.get_asset_data(asset).into_diagnostic()?;
+        let data = self.get_asset_data(asset)?;
         let hash_128 = BbfBuilder::calculate_hash_128(data);
         let hash_low = hash_128 as u64;
         let hash_high = (hash_128 >> 64) as u64;
