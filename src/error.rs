@@ -27,17 +27,6 @@ pub enum BbfError {
     )]
     InvalidMagic,
 
-    /// Indicatif can't parse progress bar template
-    ///
-    /// Indicates an invalid template being used for a progress bar builder
-    #[error("Couldn't parse indicatif progress bar template: {0}")]
-    #[diagnostic(
-        code(boundbook::indicatif_template),
-        help(
-            "Check your progress bar template syntax. See indicatif documentation for valid templates."
-        )
-    )]
-    IndicatifTemplate(#[from] indicatif::style::TemplateError),
 
     /// File is too small to contain a valid BBF structure
     ///
@@ -131,15 +120,6 @@ pub enum BbfError {
         exponent: u8,
     },
 
-    /// Clipboard operation failed
-    ///
-    /// Wraps errors from the arboard clipboard library
-    #[error("Clipboard error: {0}")]
-    #[diagnostic(
-        code(boundbook::clipboard_error),
-        help("Failed to access the system clipboard. Ensure clipboard permissions are granted.")
-    )]
-    Clipboard(#[from] arboard::Error),
 
     /// Buffered writer failed to flush
     ///
