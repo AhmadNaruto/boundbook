@@ -1,0 +1,164 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  # NDK version used for all Android cross-compilation jobs
+  NDK_VERSION: r27c
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Job 1: cross-compile one .so per platform (parallel matrix)
+# ─────────────────────────────────────────────────────────────────────────────
+jobs:
+  build:
+    name: Build · ${{ matrix.label }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # ── Android ─────────────────────────────────────────────────────────
+          - label:   "Android arm64-v8a"
+            target:  aarch64-linux-android
+            android: true
+            asset:   libio_github_libbbf-android-arm64-v8a.so
+
+          - label:   "Android armeabi-v7a"
+            target:  armv7-linux-androideabi
+            android: true
+            asset:   libio_github_libbbf-android-armeabi-v7a.so
+
+          - label:   "Android x86_64"
+            target:  x86_64-linux-android
+            android: true
+            asset:   libio_github_libbbf-android-x86_64.so
+
+          - label:   "Android x86"
+            target:  i686-linux-android
+            android: true
+            asset:   libio_github_libbbf-android-x86.so
+
+          # ── Linux ────────────────────────────────────────────────────────────
+          - label:   "Linux x86_64"
+            target:  x86_64-unknown-linux-gnu
+            android: false
+            asset:   libio_github_libbbf-linux-x86_64.so
+
+    steps:
+      # ── Checkout ─────────────────────────────────────────────────────────────
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # ── Rust toolchain with the correct cross-target ──────────────────────
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # ── System deps (mozjpeg needs NASM for assembly optimisations) ────────
+      - name: Install NASM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y nasm
+
+      # ── Cargo cache (keyed per target so ABIs don't share artifacts) ───────
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-cargo-
+
+      # ── Android NDK (only for android targets) ────────────────────────────
+      - name: Set up Android NDK ${{ env.NDK_VERSION }}
+        if: matrix.android
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+          add-to-path: true
+
+      - name: Install cargo-ndk
+        if: matrix.android
+        run: cargo install cargo-ndk --locked
+
+      # ── Build ─────────────────────────────────────────────────────────────
+      - name: Build (Android)
+        if: matrix.android
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          cargo ndk \
+            --target ${{ matrix.target }} \
+            --platform 21 \
+            build --release
+
+      - name: Build (Linux)
+        if: ${{ !matrix.android }}
+        run: cargo build --release --target ${{ matrix.target }}
+
+      # ── Rename and stage the .so with the platform suffix ─────────────────
+      - name: Stage artifact
+        run: |
+          cp target/${{ matrix.target }}/release/libio_github_libbbf.so \
+             ${{ matrix.asset }}
+
+      # ── Upload to inter-job artifact store (downloaded by release job) ─────
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}
+          retention-days: 1
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Job 2: collect all .so files and publish the GitHub Release
+# ─────────────────────────────────────────────────────────────────────────────
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # needed for full changelog generation
+
+      # ── Gather every .so produced by the build matrix ─────────────────────
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets/
+
+      # ── Create the release and upload each file individually ──────────────
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Auto-generate changelog from commits since last tag
+          generate_release_notes: true
+          # Pre-release if tag contains a dash (e.g. v1.0.0-beta.1)
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            release-assets/libio_github_libbbf-android-arm64-v8a.so
+            release-assets/libio_github_libbbf-android-armeabi-v7a.so
+            release-assets/libio_github_libbbf-android-x86_64.so
+            release-assets/libio_github_libbbf-android-x86.so
+            release-assets/libio_github_libbbf-linux-x86_64.so
