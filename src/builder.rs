@@ -633,9 +633,11 @@ impl BbfBuilder {
 
             self.align_padding(actual_alignment)?;
 
+            let processed_hash_128 = Self::calculate_hash_128(&processed_data);
+
             let asset = AssetEntry {
                 file_offset: self.current_offset,
-                asset_hash: [hash_128 as u64, (hash_128 >> 64) as u64],
+                asset_hash: [processed_hash_128 as u64, (processed_hash_128 >> 64) as u64],
                 file_size: processed_data.len() as u64,
                 flags: asset_flags,
                 reserved_value: 0,
@@ -1439,6 +1441,52 @@ mod tests {
             let img = image::load_from_memory(data).unwrap();
             assert!(img.width() == 100);
             assert!(img.height() == 100);
+        }
+    }
+
+    #[test]
+    fn test_real_image_resize_and_compress() {
+        let temp_output = NamedTempFile::new().unwrap();
+        let real_image_path = "/data/data/com.termux/files/home/.gemini/antigravity-cli/brain/f6844d04-14fb-4407-a5c3-9d42e3828cd2/test_manga_1783527619713.jpg";
+
+        // Check if the file exists before running the test (to avoid failure if file gets cleaned up)
+        if !std::path::Path::new(real_image_path).exists() {
+            return;
+        }
+
+        // 1. Build a BBF by resizing the real image to width 400 and compressing to Webp (quality 85)
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
+            let options = ImageProcessingOptions {
+                target_width: Some(400),
+                compression: Some(CompressionOptions {
+                    format: OutputFormat::Webp,
+                    quality: 85,
+                }),
+            };
+            builder.add_page_processed(real_image_path, 0, 0, &options).unwrap();
+            builder.finalize().unwrap();
+        }
+
+        // 2. Read back and verify the processed image properties
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            assert!(reader.page_count() == 1);
+            
+            let assets = reader.assets().unwrap();
+            assert!(assets[0].media_type == MediaType::Webp as u8);
+
+            let data = reader.get_asset_data(&assets[0]).unwrap();
+            let img = image::load_from_memory(data).unwrap();
+            
+            // Check that it was resized to width 400
+            assert!(img.width() == 400);
+            
+            // Check that height is scaled proportionally (since original is 9:16, 400 * 16 / 9 = ~711)
+            let height = img.height();
+            assert!(height > 650 && height < 750);
+            
+            assert!(reader.verify_integrity().unwrap());
         }
     }
 
