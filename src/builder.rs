@@ -2,7 +2,7 @@ use {
     crate::prelude::*,
     hashbrown::HashMap,
     std::{
-        fs::File,
+        fs::{File, OpenOptions},
         io::{BufWriter, Seek, Write},
         path::Path,
     },
@@ -146,6 +146,109 @@ impl BbfBuilder {
             DEFAULT_SMALL_REAM_THRESHOLD,
             BBF_VARIABLE_REAM_SIZE_FLAG,
         )
+    }
+
+    /// opens an existing BBF file in append mode
+    ///
+    /// loads all existing assets, pages, sections, metadata, and string pool entries into the
+    /// builder state. seeks to the start of the index region so that newly added assets will
+    /// overwrite the old index region, eliminating any empty padding/dead space.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - path to the existing BBF file
+    ///
+    /// # Returns
+    ///
+    /// a new [`BbfBuilder`] instance primed with the existing content, ready to accept updates
+    ///
+    /// # Errors
+    ///
+    /// returns an error if the file cannot be read, validated, or opened in read-write mode
+    pub fn open_append<P: AsRef<Path>>(path: P) -> Result<Self> {
+        let reader = BbfReader::open(&path)?;
+
+        let header = *reader.header();
+        let footer = *reader.footer();
+
+        let existing_assets = reader.assets()?.to_vec();
+        let existing_pages = reader.pages()?.to_vec();
+        let existing_sections = reader.sections()?.to_vec();
+        let existing_metadata = reader.metadata()?.to_vec();
+
+        let mut string_pool = Vec::new();
+        let mut string_map = HashMap::new();
+
+        let pool_start = footer.string_pool_offset as usize;
+        let pool_size = footer.string_pool_size as usize;
+        if pool_size > 0 {
+            let raw_data = reader.raw_data();
+            let pool_end = pool_start
+                .checked_add(pool_size)
+                .ok_or_else(|| BbfError::Other {
+                    message: "String pool end offset overflow".into(),
+                })?;
+
+            if pool_end <= raw_data.len() {
+                let pool_data = &raw_data[pool_start..pool_end];
+                string_pool = pool_data.to_vec();
+
+                let mut offset = 0;
+                while offset < pool_data.len() {
+                    if let Some(null_pos) = pool_data[offset..].iter().position(|&b| b == 0) {
+                        let end_offset = offset
+                            .checked_add(null_pos)
+                            .ok_or_else(|| BbfError::IntegerOverflow {
+                                description: "string pool entry parsing overflow".into(),
+                            })?;
+                        let s_bytes = &pool_data[offset..end_offset];
+                        if let Ok(s) = std::str::from_utf8(s_bytes) {
+                            string_map.insert(s.to_string(), offset as u64);
+                        }
+                        offset = end_offset
+                            .checked_add(1)
+                            .ok_or_else(|| BbfError::IntegerOverflow {
+                                description: "string pool parsing offset overflow".into(),
+                            })?;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let mut dedupe_map = HashMap::new();
+        for (idx, asset) in existing_assets.iter().enumerate() {
+            let hash128 = (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64);
+            dedupe_map.insert(hash128, idx as u64);
+        }
+
+        std::mem::drop(reader);
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)?;
+
+        let index_start = header.footer_offset;
+        file.seek(std::io::SeekFrom::Start(index_start))?;
+
+        let writer = BufWriter::new(file);
+
+        Ok(Self {
+            writer,
+            current_offset: index_start,
+            assets: existing_assets,
+            pages: existing_pages,
+            sections: existing_sections,
+            metadata: existing_metadata,
+            string_pool,
+            dedupe_map,
+            string_map,
+            guard_value: header.alignment,
+            ream_value: header.ream_size,
+            header_flags: header.flags,
+        })
     }
 
     /// writes a struct directly to the buffered writer as raw bytes
@@ -519,6 +622,12 @@ impl BbfBuilder {
         self.writer.get_mut().sync_all()?;
 
         let mut file = self.writer.into_inner()?;
+        let total_len = footer_offset
+            .checked_add(std::mem::size_of::<BbfFooter>() as u64)
+            .ok_or_else(|| BbfError::IntegerOverflow {
+                description: "file size calculation overflow".into(),
+            })?;
+        file.set_len(total_len)?;
         file.seek(std::io::SeekFrom::Start(0))?;
 
         let header = BbfHeader {
@@ -610,6 +719,54 @@ mod tests {
         let builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
         assert!(builder.asset_count() == 0);
         assert!(builder.page_count() == 0);
+    }
+
+    #[test]
+    fn test_builder_append() {
+        let temp_output = NamedTempFile::new().unwrap();
+        let test_image1 = create_test_image("png", 1024);
+        let test_image2 = create_test_image("png", 2048);
+
+        // Step 1: Create initial book with 1 page
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
+            builder.add_page(test_image1.path(), 0, 0).unwrap();
+            builder.add_section("Chapter 1", 0, None);
+            builder.add_metadata("Title", "Test Manga", None);
+            builder.finalize().unwrap();
+        }
+
+        // Step 2: Open in append mode and add second page / chapter
+        {
+            let mut builder = BbfBuilder::open_append(temp_output.path()).unwrap();
+            assert!(builder.page_count() == 1);
+            assert!(builder.asset_count() == 1);
+            assert!(builder.section_count() == 1);
+            assert!(builder.metadata_count() == 1);
+
+            builder.add_page(test_image2.path(), 1, 1).unwrap();
+            builder.add_section("Chapter 2", 1, None);
+            builder.finalize().unwrap();
+        }
+
+        // Step 3: Read back and verify all contents
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            assert!(reader.page_count() == 2);
+            assert!(reader.asset_count() == 2);
+
+            let sections = reader.sections().unwrap();
+            assert!(sections.len() == 2);
+            assert!(reader.get_string(sections[0].section_title_offset).unwrap() == "Chapter 1");
+            assert!(reader.get_string(sections[1].section_title_offset).unwrap() == "Chapter 2");
+
+            let metadata = reader.metadata().unwrap();
+            assert!(metadata.len() == 1);
+            assert!(reader.get_string(metadata[0].key_offset).unwrap() == "Title");
+            assert!(reader.get_string(metadata[0].value_offset).unwrap() == "Test Manga");
+
+            assert!(reader.verify_integrity().unwrap());
+        }
     }
 
     #[test]

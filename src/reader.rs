@@ -555,6 +555,11 @@ impl BbfReader {
     pub const fn footer(&self) -> &BbfFooter {
         &self.footer
     }
+
+    /// returns a reference to the raw memory-mapped file bytes
+    pub fn raw_data(&self) -> &[u8] {
+        &self.mmap
+    }
 }
 
 #[cfg(test)]
