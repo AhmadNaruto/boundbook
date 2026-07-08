@@ -115,8 +115,7 @@ impl BbfBuilder {
             });
         }
 
-        let file = File::create(output_path)
-            ?;
+        let file = File::create(output_path)?;
         let mut writer = BufWriter::new(file);
 
         let header = BbfHeader {
@@ -131,8 +130,7 @@ impl BbfBuilder {
             reserved: [0; 40],
         };
 
-        Self::write_struct(&mut writer, &header)
-            ?;
+        Self::write_struct(&mut writer, &header)?;
         let current_offset = std::mem::size_of::<BbfHeader>() as u64;
 
         Ok(Self {
@@ -226,20 +224,21 @@ impl BbfBuilder {
                 let mut offset = 0;
                 while offset < pool_data.len() {
                     if let Some(null_pos) = pool_data[offset..].iter().position(|&b| b == 0) {
-                        let end_offset = offset
-                            .checked_add(null_pos)
-                            .ok_or_else(|| BbfError::IntegerOverflow {
+                        let end_offset = offset.checked_add(null_pos).ok_or_else(|| {
+                            BbfError::IntegerOverflow {
                                 description: "string pool entry parsing overflow".into(),
-                            })?;
+                            }
+                        })?;
                         let s_bytes = &pool_data[offset..end_offset];
                         if let Ok(s) = std::str::from_utf8(s_bytes) {
                             string_map.insert(s.to_string(), offset as u64);
                         }
-                        offset = end_offset
-                            .checked_add(1)
-                            .ok_or_else(|| BbfError::IntegerOverflow {
-                                description: "string pool parsing offset overflow".into(),
-                            })?;
+                        offset =
+                            end_offset
+                                .checked_add(1)
+                                .ok_or_else(|| BbfError::IntegerOverflow {
+                                    description: "string pool parsing offset overflow".into(),
+                                })?;
                     } else {
                         break;
                     }
@@ -270,10 +269,7 @@ impl BbfBuilder {
 
         std::mem::drop(reader);
 
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&path)?;
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
 
         let index_start = header.footer_offset;
         file.seek(std::io::SeekFrom::Start(index_start))?;
@@ -319,7 +315,11 @@ impl BbfBuilder {
             None => return Ok(false),
         };
 
-        let target_idx = match self.sections.iter().position(|s| s.section_title_offset == title_offset) {
+        let target_idx = match self
+            .sections
+            .iter()
+            .position(|s| s.section_title_offset == title_offset)
+        {
             Some(idx) => idx,
             None => return Ok(false),
         };
@@ -329,9 +329,11 @@ impl BbfBuilder {
         while i < sections_to_delete.len() {
             let parent_idx = sections_to_delete[i];
             let parent_title_offset = self.sections[parent_idx].section_title_offset;
-            
+
             for (idx, sec) in self.sections.iter().enumerate() {
-                if sec.section_parent_offset == parent_title_offset && !sections_to_delete.contains(&idx) {
+                if sec.section_parent_offset == parent_title_offset
+                    && !sections_to_delete.contains(&idx)
+                {
                     sections_to_delete.push(idx);
                 }
             }
@@ -340,7 +342,8 @@ impl BbfBuilder {
             })?;
         }
 
-        let deleted_title_offsets: Vec<u64> = sections_to_delete.iter()
+        let deleted_title_offsets: Vec<u64> = sections_to_delete
+            .iter()
             .map(|&idx| self.sections[idx].section_title_offset)
             .collect();
 
@@ -348,14 +351,16 @@ impl BbfBuilder {
         for &sec_idx in &sections_to_delete {
             let sec = self.sections[sec_idx];
             let start_page = sec.section_start_index;
-            
+
             let mut end_page = self.pages.len() as u64;
             for other_sec in &self.sections {
-                if other_sec.section_start_index > start_page && other_sec.section_start_index < end_page {
+                if other_sec.section_start_index > start_page
+                    && other_sec.section_start_index < end_page
+                {
                     end_page = other_sec.section_start_index;
                 }
             }
-            
+
             if start_page < end_page {
                 let mut p = start_page;
                 while p < end_page {
@@ -384,9 +389,12 @@ impl BbfBuilder {
             let mut decrement: u64 = 0;
             for &p_idx in &pages_to_remove {
                 if p_idx < sec.section_start_index {
-                    decrement = decrement.checked_add(1).ok_or_else(|| BbfError::IntegerOverflow {
-                        description: "section offset adjustment overflow".into(),
-                    })?;
+                    decrement =
+                        decrement
+                            .checked_add(1)
+                            .ok_or_else(|| BbfError::IntegerOverflow {
+                                description: "section offset adjustment overflow".into(),
+                            })?;
                 }
             }
             sec.section_start_index = sec.section_start_index.saturating_sub(decrement);
@@ -409,7 +417,12 @@ impl BbfBuilder {
 
         // Remove all old "oh_" metadata entries
         self.metadata.retain(|meta| {
-            if let Some(key) = self.string_map.iter().find(|&(_, &off)| off == meta.key_offset).map(|(s, _)| s.as_str()) {
+            if let Some(key) = self
+                .string_map
+                .iter()
+                .find(|&(_, &off)| off == meta.key_offset)
+                .map(|(s, _)| s.as_str())
+            {
                 !key.starts_with("oh_")
             } else {
                 true
@@ -428,12 +441,16 @@ impl BbfBuilder {
                 asset_map.insert(old_idx_u64, new_idx_u64);
                 new_assets.push(*asset);
 
-                let orig_hash = old_idx_to_orig_hash.get(&old_idx_u64).copied().unwrap_or_else(|| {
-                    (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64)
-                });
+                let orig_hash = old_idx_to_orig_hash
+                    .get(&old_idx_u64)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64)
+                    });
                 new_dedupe_map.insert(orig_hash, new_idx_u64);
 
-                let processed_hash = (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64);
+                let processed_hash =
+                    (asset.asset_hash[0] as u128) | ((asset.asset_hash[1] as u128) << 64);
                 if orig_hash != processed_hash {
                     new_oh_metadata.push((new_idx_u64, orig_hash));
                 }
@@ -661,18 +678,20 @@ impl BbfBuilder {
         let asset_index = if let Some(&idx) = self.dedupe_map.get(&hash_128) {
             idx
         } else {
-            let (processed_data, media_type) = self.process_and_resize_image(original_data, options, fallback_media_type)?;
-            
+            let (processed_data, media_type) =
+                self.process_and_resize_image(original_data, options, fallback_media_type)?;
+
             let alignment_bytes = 1u64 << self.guard_value;
             let threshold_bytes = 1u64 << self.ream_value;
 
             let variable_align = self.header_flags & BBF_VARIABLE_REAM_SIZE_FLAG != 0;
 
-            let actual_alignment = if variable_align && (processed_data.len() as u64) < threshold_bytes {
-                8
-            } else {
-                alignment_bytes
-            };
+            let actual_alignment =
+                if variable_align && (processed_data.len() as u64) < threshold_bytes {
+                    8
+                } else {
+                    alignment_bytes
+                };
 
             self.align_padding(actual_alignment)?;
 
@@ -689,7 +708,8 @@ impl BbfBuilder {
             };
 
             self.writer.write_all(&processed_data)?;
-            self.current_offset = self.current_offset
+            self.current_offset = self
+                .current_offset
                 .checked_add(processed_data.len() as u64)
                 .ok_or_else(|| BbfError::IntegerOverflow {
                     description: "asset offset calculation overflow".into(),
@@ -770,7 +790,8 @@ impl BbfBuilder {
                 })?,
                 dyn_img.to_rgba8().into_raw(),
                 fast_image_resize::PixelType::U8x4,
-            ).map_err(|e| BbfError::Other {
+            )
+            .map_err(|e| BbfError::Other {
                 message: format!("Failed to create source image view: {}", e),
             })?;
 
@@ -863,7 +884,13 @@ impl BbfBuilder {
                 let mut png_bytes = Vec::new();
                 let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
                 use image::ImageEncoder;
-                encoder.write_image(&resized_pixels, new_width, new_height, image::ExtendedColorType::Rgba8)
+                encoder
+                    .write_image(
+                        &resized_pixels,
+                        new_width,
+                        new_height,
+                        image::ExtendedColorType::Rgba8,
+                    )
                     .map_err(|e| BbfError::Other {
                         message: format!("PNG encoding failed: {}", e),
                     })?;
@@ -903,9 +930,12 @@ impl BbfBuilder {
 
         for page in pages {
             let old_asset_idx = page.asset_index;
-            let asset = assets.get(old_asset_idx as usize).ok_or_else(|| BbfError::InvalidOffset {
-                description: format!("Page asset index {} out of bounds", old_asset_idx),
-            })?;
+            let asset =
+                assets
+                    .get(old_asset_idx as usize)
+                    .ok_or_else(|| BbfError::InvalidOffset {
+                        description: format!("Page asset index {} out of bounds", old_asset_idx),
+                    })?;
             let asset_data = reader.get_asset_data(asset)?;
             let media_type = MediaType::from(asset.media_type);
 
@@ -1384,7 +1414,11 @@ mod tests {
         }
     }
 
-    fn create_valid_test_image(width: u32, height: u32, format: image::ImageFormat) -> NamedTempFile {
+    fn create_valid_test_image(
+        width: u32,
+        height: u32,
+        format: image::ImageFormat,
+    ) -> NamedTempFile {
         use image::{ImageBuffer, Rgba};
         let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(width, height);
         let temp = NamedTempFile::new().unwrap();
@@ -1414,7 +1448,9 @@ mod tests {
                     quality: 80,
                 }),
             };
-            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder
+                .add_page_processed(original_image.path(), 0, 0, &options)
+                .unwrap();
             builder.finalize().unwrap();
         }
 
@@ -1433,7 +1469,7 @@ mod tests {
             // Read the asset bytes and decode to check dimensions
             let data = reader.get_asset_data(asset).unwrap();
             let img = image::load_from_memory(data).unwrap();
-            
+
             // Should be 50x50 because original was 100x100 resized proportionally by width to 50
             assert!(img.width() == 50);
             assert!(img.height() == 50);
@@ -1452,7 +1488,9 @@ mod tests {
                 target_width: Some(60),
                 compression: None,
             };
-            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder
+                .add_page_processed(original_image.path(), 0, 0, &options)
+                .unwrap();
             builder.finalize().unwrap();
         }
 
@@ -1478,7 +1516,9 @@ mod tests {
                     quality: 75,
                 }),
             };
-            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder
+                .add_page_processed(original_image.path(), 0, 0, &options)
+                .unwrap();
             builder.finalize().unwrap();
         }
 
@@ -1500,7 +1540,10 @@ mod tests {
         let real_image_path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/test_manga.jpg");
 
         // Assert that the image file exists
-        assert!(std::path::Path::new(real_image_path).exists(), "Real image fixture not found");
+        assert!(
+            std::path::Path::new(real_image_path).exists(),
+            "Real image fixture not found"
+        );
 
         // 1. Build a BBF by resizing the real image to width 400 and compressing to Webp (quality 85)
         {
@@ -1512,7 +1555,9 @@ mod tests {
                     quality: 85,
                 }),
             };
-            builder.add_page_processed(real_image_path, 0, 0, &options).unwrap();
+            builder
+                .add_page_processed(real_image_path, 0, 0, &options)
+                .unwrap();
             builder.finalize().unwrap();
         }
 
@@ -1520,20 +1565,20 @@ mod tests {
         {
             let reader = BbfReader::open(temp_output.path()).unwrap();
             assert!(reader.page_count() == 1);
-            
+
             let assets = reader.assets().unwrap();
             assert!(assets[0].media_type == MediaType::Webp as u8);
 
             let data = reader.get_asset_data(&assets[0]).unwrap();
             let img = image::load_from_memory(data).unwrap();
-            
+
             // Check that it was resized to width 400
             assert!(img.width() == 400);
-            
+
             // Check that height is scaled proportionally (since original is 9:16, 400 * 16 / 9 = ~711)
             let height = img.height();
             assert!(height > 650 && height < 750);
-            
+
             assert!(reader.verify_integrity().unwrap());
         }
     }
@@ -1554,17 +1599,21 @@ mod tests {
         // 1. Create a BBF, add the image as Page 0 (processed)
         {
             let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
-            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder
+                .add_page_processed(original_image.path(), 0, 0, &options)
+                .unwrap();
             builder.finalize().unwrap();
         }
 
         // 2. Open in append mode and add the EXACT SAME image as Page 1 (processed)
         {
             let mut builder = BbfBuilder::open_append(temp_output.path()).unwrap();
-            
+
             // Deduplication MUST detect that this image is a duplicate and reuse the existing asset!
-            builder.add_page_processed(original_image.path(), 1, 0, &options).unwrap();
-            
+            builder
+                .add_page_processed(original_image.path(), 1, 0, &options)
+                .unwrap();
+
             assert!(builder.asset_count() == 1); // Asset count should still be 1 (deduplicated!)
             builder.finalize().unwrap();
         }
@@ -1791,13 +1840,8 @@ mod tests {
     fn test_petrification_flag_preserved() {
         let temp_output = NamedTempFile::new().unwrap();
         let test_image = create_test_image("png", 256);
-        let mut builder = BbfBuilder::new(
-            temp_output.path(),
-            12,
-            16,
-            BBF_PETRIFICATION_FLAG,
-        )
-        .unwrap();
+        let mut builder =
+            BbfBuilder::new(temp_output.path(), 12, 16, BBF_PETRIFICATION_FLAG).unwrap();
 
         builder.add_page(test_image.path(), 0, 0).unwrap();
         builder.finalize().unwrap();

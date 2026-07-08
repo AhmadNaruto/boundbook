@@ -5,7 +5,7 @@ mod error;
 mod reader;
 
 pub use {
-    builder::{BbfBuilder, ImageProcessingOptions, CompressionOptions, OutputFormat},
+    builder::{BbfBuilder, CompressionOptions, ImageProcessingOptions, OutputFormat},
     error::{BbfError, Result},
     reader::BbfReader,
 };

@@ -1,10 +1,7 @@
 use {
     crate::prelude::*,
     rayon::iter::{IntoParallelRefIterator, ParallelIterator},
-    std::{
-        fs::File,
-        path::Path,
-    },
+    std::{fs::File, path::Path},
 };
 
 /// a BBF file reader
@@ -55,20 +52,16 @@ impl BbfReader {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let file = File::open(path)?;
         let mmap = unsafe {
-            memmap2::Mmap::map(&file)
-                .map_err(|e| BbfError::Other {
-                    message: format!("failed to mem-map the file: {}", e),
-                })?
+            memmap2::Mmap::map(&file).map_err(|e| BbfError::Other {
+                message: format!("failed to mem-map the file: {}", e),
+            })?
         };
 
         if mmap.len() < std::mem::size_of::<BbfHeader>() + std::mem::size_of::<BbfFooter>() {
             return Err(BbfError::FileTooSmall);
         }
 
-        let header: BbfHeader = unsafe {
-            Self::read_struct(&mmap, 0)
-                ?
-        };
+        let header: BbfHeader = unsafe { Self::read_struct(&mmap, 0)? };
 
         if &header.magic != MAGIC {
             return Err(BbfError::InvalidMagic);
@@ -88,8 +81,7 @@ impl BbfReader {
             });
         }
 
-        let footer: BbfFooter =
-            unsafe { Self::read_struct(&mmap, header.footer_offset as usize)? };
+        let footer: BbfFooter = unsafe { Self::read_struct(&mmap, header.footer_offset as usize)? };
 
         if footer.flags != 0 {
             eprintln!("Warning: BBF footer has nonzero flags");
@@ -189,12 +181,12 @@ impl BbfReader {
         }
 
         let start = pool_start + offset as usize;
-        let pool_end = pool_start
-            .checked_add(pool_size)
-            .ok_or_else(|| BbfError::InvalidOffset {
-                description: "String pool offset + size overflow".into(),
-            })
-            ?;
+        let pool_end =
+            pool_start
+                .checked_add(pool_size)
+                .ok_or_else(|| BbfError::InvalidOffset {
+                    description: "String pool offset + size overflow".into(),
+                })?;
 
         if start >= self.mmap.len() || pool_end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -207,8 +199,7 @@ impl BbfReader {
         let str_end = data[..scan_limit]
             .iter()
             .position(|&b| b == 0)
-            .ok_or_else(|| BbfError::InvalidUtf8)
-            ?;
+            .ok_or_else(|| BbfError::InvalidUtf8)?;
 
         std::str::from_utf8(&data[..str_end]).map_err(|_| BbfError::InvalidUtf8)
     }
@@ -240,8 +231,7 @@ impl BbfReader {
             .checked_add(size)
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Asset table offset + size overflow".into(),
-            })
-            ?;
+            })?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -279,15 +269,13 @@ impl BbfReader {
             .checked_mul(std::mem::size_of::<PageEntry>())
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Page table size calculation overflow".into(),
-            })
-            ?;
+            })?;
 
         let end = offset
             .checked_add(size)
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Page table offset + size overflow".into(),
-            })
-            ?;
+            })?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -325,8 +313,7 @@ impl BbfReader {
             .checked_mul(std::mem::size_of::<Section>())
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Section table size calculation overflow".into(),
-            })
-            ?;
+            })?;
 
         let end = offset
             .checked_add(size)
@@ -370,15 +357,13 @@ impl BbfReader {
             .checked_mul(std::mem::size_of::<Metadata>())
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Metadata table size calculation overflow".into(),
-            })
-            ?;
+            })?;
 
         let end = offset
             .checked_add(size)
             .ok_or_else(|| BbfError::InvalidOffset {
                 description: "Metadata table offset + size overflow".into(),
-            })
-            ?;
+            })?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
@@ -415,12 +400,12 @@ impl BbfReader {
     pub fn get_asset_data(&self, asset: &AssetEntry) -> Result<&[u8]> {
         let start = asset.file_offset as usize;
 
-        let end = start
-            .checked_add(asset.file_size as usize)
-            .ok_or_else(|| BbfError::InvalidOffset {
-                description: "Asset offset + size overflow".into(),
-            })
-            ?;
+        let end =
+            start
+                .checked_add(asset.file_size as usize)
+                .ok_or_else(|| BbfError::InvalidOffset {
+                    description: "Asset offset + size overflow".into(),
+                })?;
 
         if end > self.mmap.len() {
             return Err(BbfError::InvalidOffset {
