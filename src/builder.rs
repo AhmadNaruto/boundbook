@@ -766,14 +766,46 @@ impl BbfBuilder {
             return Ok((original_bytes.to_vec(), media_type));
         }
 
-        // 1. Decode original image bytes to raw RGBA8 pixels
+        // 1. Decode original image bytes to raw RGBA8 pixels.
+        //
+        // JPEG is decoded via mozjpeg (already a direct dependency for encoding)
+        // to avoid pulling in zune-jpeg as a second JPEG library.
+        // PNG and WebP are decoded via the `image` crate (features still enabled).
         let format = image::guess_format(original_bytes).map_err(|e| BbfError::Other {
             message: format!("Failed to guess image format: {}", e),
         })?;
-        let dyn_img = image::load_from_memory(original_bytes).map_err(|e| BbfError::Other {
-            message: format!("Failed to decode image: {}", e),
-        })?;
-        let (width, height) = dyn_img.dimensions();
+
+        let (raw_rgba8, width, height) = if format == ImageFormat::Jpeg {
+            // Decode JPEG → RGBA8 using mozjpeg decompress
+            let decomp = std::panic::catch_unwind(|| -> Option<(Vec<u8>, usize, usize)> {
+                let d = mozjpeg::Decompress::with_markers(mozjpeg::ALL_MARKERS)
+                    .from_mem(original_bytes)
+                    .ok()?;
+                let w = d.width();
+                let h = d.height();
+                let mut rgba = d.rgba().ok()?;
+                let pixels: Vec<[u8; 4]> = rgba.read_scanlines().ok()?;
+                rgba.finish().ok()?;
+                let flat: Vec<u8> = pixels.into_iter().flatten().collect();
+                Some((flat, w, h))
+            });
+
+            let (pixels, w, h) = decomp
+                .map_err(|_| BbfError::Other {
+                    message: "MozJPEG JPEG decode panicked".into(),
+                })?
+                .ok_or_else(|| BbfError::Other {
+                    message: "MozJPEG JPEG decode failed".into(),
+                })?;
+            (pixels, w as u32, h as u32)
+        } else {
+            // PNG / WebP / other — decode via `image` crate
+            let dyn_img = image::load_from_memory(original_bytes).map_err(|e| BbfError::Other {
+                message: format!("Failed to decode image: {}", e),
+            })?;
+            let (w, h) = dyn_img.dimensions();
+            (dyn_img.into_rgba8().into_raw(), w, h)
+        };
 
         // 2. Perform resize if target_width is requested
         let (resized_pixels, new_width, new_height) = if let Some(target_w) = options.target_width {
@@ -788,7 +820,7 @@ impl BbfBuilder {
                 std::num::NonZeroU32::new(height).ok_or_else(|| BbfError::Other {
                     message: "Invalid original image height".into(),
                 })?,
-                dyn_img.into_rgba8().into_raw(),
+                raw_rgba8,
                 fast_image_resize::PixelType::U8x4,
             )
             .map_err(|e| BbfError::Other {
@@ -818,7 +850,7 @@ impl BbfBuilder {
             (dst_img.into_vec(), target_w, target_h)
         } else {
             // No resize requested, keep original pixels as RGBA8
-            (dyn_img.into_rgba8().into_raw(), width, height)
+            (raw_rgba8, width, height)
         };
 
         // 3. Compress / Encode the image
