@@ -568,6 +568,145 @@ impl BbfBuilder {
         Ok(())
     }
 
+    /// adds a page directly from memory bytes
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - the raw image bytes
+    /// * `media_type` - the image format type
+    /// * `page_flags` - flags for the page entry
+    /// * `asset_flags` - flags for the asset entry
+    ///
+    /// # Returns
+    ///
+    /// `Ok(())` on success
+    ///
+    /// # Errors
+    ///
+    /// returns an error if writing to file fails or arithmetic operations overflow
+    #[macroni_n_cheese::mathinator2000]
+    pub fn add_page_bytes(
+        &mut self,
+        data: &[u8],
+        media_type: MediaType,
+        page_flags: u32,
+        asset_flags: u32,
+    ) -> Result<()> {
+        let hash_128 = Self::calculate_hash_128(data);
+
+        let asset_index = if let Some(&idx) = self.dedupe_map.get(&hash_128) {
+            idx
+        } else {
+            let alignment_bytes = 1u64 << self.guard_value;
+            let threshold_bytes = 1u64 << self.ream_value;
+
+            let variable_align = self.header_flags & BBF_VARIABLE_REAM_SIZE_FLAG != 0;
+
+            let actual_alignment = if variable_align && (data.len() as u64) < threshold_bytes {
+                8
+            } else {
+                alignment_bytes
+            };
+
+            self.align_padding(actual_alignment)?;
+
+            let asset = AssetEntry {
+                file_offset: self.current_offset,
+                asset_hash: [hash_128 as u64, (hash_128 >> 64) as u64],
+                file_size: data.len() as u64,
+                flags: asset_flags,
+                reserved_value: 0,
+                media_type: media_type as u8,
+                reserved: [0; 9],
+            };
+
+            self.writer.write_all(data)?;
+            self.current_offset = self.current_offset
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| BbfError::IntegerOverflow {
+                    description: "asset offset calculation overflow".into(),
+                })?;
+
+            let idx = self.assets.len() as u64;
+            self.assets.push(asset);
+            self.dedupe_map.insert(hash_128, idx);
+            idx
+        };
+
+        self.pages.push(PageEntry {
+            asset_index,
+            flags: page_flags,
+            reserved: [0; 4],
+        });
+
+        Ok(())
+    }
+
+    /// defragments (packs) a BBF file, copying only referenced assets to reclaim deleted space
+    ///
+    /// reads the file at `input_path` and writes a clean, optimized copy at `output_path` that
+    /// physically removes all unreferenced/orphaned image data left behind by deleted chapters.
+    ///
+    /// # Arguments
+    ///
+    /// * `input_path` - path to the existing fragmented BBF file
+    /// * `output_path` - path where the defragmented BBF file will be saved
+    ///
+    /// # Errors
+    ///
+    /// returns an error if reading from input, writing to output, or parsing fails
+    pub fn pack<P1: AsRef<Path>, P2: AsRef<Path>>(input_path: P1, output_path: P2) -> Result<()> {
+        let reader = BbfReader::open(&input_path)?;
+        let header = *reader.header();
+
+        let mut builder = BbfBuilder::new(
+            &output_path,
+            header.alignment,
+            header.ream_size,
+            header.flags,
+        )?;
+
+        let assets = reader.assets()?;
+        let pages = reader.pages()?;
+        let sections = reader.sections()?;
+        let metadata = reader.metadata()?;
+
+        for page in pages {
+            let old_asset_idx = page.asset_index;
+            let asset = assets.get(old_asset_idx as usize).ok_or_else(|| BbfError::InvalidOffset {
+                description: format!("Page asset index {} out of bounds", old_asset_idx),
+            })?;
+            let asset_data = reader.get_asset_data(asset)?;
+            let media_type = MediaType::from(asset.media_type);
+
+            builder.add_page_bytes(asset_data, media_type, page.flags, asset.flags)?;
+        }
+
+        for sec in sections {
+            let title = reader.get_string(sec.section_title_offset)?;
+            let parent = if sec.section_parent_offset == u64::MAX {
+                None
+            } else {
+                Some(reader.get_string(sec.section_parent_offset)?)
+            };
+            builder.add_section(title, sec.section_start_index, parent);
+        }
+
+        for meta in metadata {
+            let key = reader.get_string(meta.key_offset)?;
+            let val = reader.get_string(meta.value_offset)?;
+            let parent = if meta.parent_offset == u64::MAX {
+                None
+            } else {
+                Some(reader.get_string(meta.parent_offset)?)
+            };
+            builder.add_metadata(key, val, parent);
+        }
+
+        builder.finalize()?;
+        Ok(())
+    }
+
     /// gets or adds a string to the string pool
     ///
     /// checks if the string already exists in the pool and returns its offset, or adds it as a
@@ -953,6 +1092,61 @@ mod tests {
             assert!(sections.len() == 2);
             assert!(reader.get_string(sections[0].section_title_offset).unwrap() == "Chapter 1");
             assert!(reader.get_string(sections[1].section_title_offset).unwrap() == "Chapter 3");
+            let start_idx = sections[1].section_start_index;
+            assert!(start_idx == 1);
+
+            assert!(reader.verify_integrity().unwrap());
+        }
+    }
+
+    #[test]
+    fn test_builder_pack() {
+        let temp_input = NamedTempFile::new().unwrap();
+        let temp_output = NamedTempFile::new().unwrap();
+        let test_image1 = create_test_image("png", 1024);
+        let test_image2 = create_test_image("png", 2048);
+        let test_image3 = create_test_image("png", 3072);
+
+        // Step 1: Create a book with 3 pages in 3 chapters
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_input.path()).unwrap();
+            builder.add_page(test_image1.path(), 0, 0).unwrap();
+            builder.add_section("Chapter 1", 0, None);
+            builder.add_page(test_image2.path(), 1, 1).unwrap();
+            builder.add_section("Chapter 2", 1, None);
+            builder.add_page(test_image3.path(), 2, 2).unwrap();
+            builder.add_section("Chapter 3", 2, None);
+            builder.finalize().unwrap();
+        }
+
+        // Step 2: Remove Chapter 2 (leaves image data bytes in file, but removes from index)
+        {
+            let mut builder = BbfBuilder::open_append(temp_input.path()).unwrap();
+            builder.remove_section("Chapter 2").unwrap();
+            builder.finalize().unwrap();
+        }
+
+        let input_size = std::fs::metadata(temp_input.path()).unwrap().len();
+
+        // Step 3: Run pack to generate defragmented output
+        BbfBuilder::pack(temp_input.path(), temp_output.path()).unwrap();
+
+        let output_size = std::fs::metadata(temp_output.path()).unwrap().len();
+
+        // Output size MUST be physically smaller than input size since Chapter 2's image bytes are stripped!
+        assert!(output_size < input_size);
+
+        // Step 4: Verify the packed file has correct contents
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            assert!(reader.page_count() == 2);
+            assert!(reader.asset_count() == 2);
+
+            let sections = reader.sections().unwrap();
+            assert!(sections.len() == 2);
+            assert!(reader.get_string(sections[0].section_title_offset).unwrap() == "Chapter 1");
+            assert!(reader.get_string(sections[1].section_title_offset).unwrap() == "Chapter 3");
+
             let start_idx = sections[1].section_start_index;
             assert!(start_idx == 1);
 
