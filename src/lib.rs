@@ -2,6 +2,7 @@
 mod _types;
 mod builder;
 mod error;
+mod jni;
 mod reader;
 
 pub use {
