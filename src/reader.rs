@@ -803,7 +803,9 @@ mod tests {
 
         {
             let mut data = std::fs::read(temp_output.path()).unwrap();
-            let corrupt_offset = std::mem::size_of::<crate::_types::BbfHeader>() + 100;
+            let corrupt_offset = std::mem::size_of::<crate::_types::BbfHeader>()
+                .checked_add(100)
+                .unwrap();
             if corrupt_offset < data.len() {
                 data[corrupt_offset] ^= 0xFF;
                 std::fs::write(temp_output.path(), &data).unwrap();
