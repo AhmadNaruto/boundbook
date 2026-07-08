@@ -1,6 +1,7 @@
 use {
     crate::prelude::*,
     hashbrown::{HashMap, HashSet},
+    image::GenericImageView,
     std::{
         fs::{File, OpenOptions},
         io::{BufWriter, Seek, Write},
@@ -8,6 +9,35 @@ use {
     },
     xxhash_rust::xxh3::{Xxh3, xxh3_128},
 };
+
+/// Target output image format for compression
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    /// JPEG format (compressed with MozJPEG)
+    Jpeg,
+    /// WebP format (compressed with LibWebP)
+    Webp,
+    /// PNG format (compressed with default PNG encoder)
+    Png,
+}
+
+/// Options for compressing resized assets
+#[derive(Debug, Clone, Copy)]
+pub struct CompressionOptions {
+    /// Format to compress the asset to
+    pub format: OutputFormat,
+    /// Compression quality from 1 to 100
+    pub quality: u8,
+}
+
+/// Configuration options for resizing and compressing pages before they are stored in the BBF file
+#[derive(Debug, Clone, Copy)]
+pub struct ImageProcessingOptions {
+    /// Target width in pixels. If Some, the image will be scaled proportionally.
+    pub target_width: Option<u32>,
+    /// Compression settings. If None, original format and quality are preserved.
+    pub compression: Option<CompressionOptions>,
+}
 
 /// a BBF file builder
 ///
@@ -507,6 +537,10 @@ impl BbfBuilder {
     /// - writing image data to the buffer fails
     /// - aligning padding fails
     #[macroni_n_cheese::mathinator2000]
+    /// adds a page from a file path
+    ///
+    /// reads the file and appends it to the builder state.
+    #[macroni_n_cheese::mathinator2000]
     pub fn add_page<P: AsRef<Path>>(
         &mut self,
         image_path: P,
@@ -514,76 +548,21 @@ impl BbfBuilder {
         asset_flags: u32,
     ) -> Result<()> {
         let data = std::fs::read(image_path.as_ref())?;
-        let hash_128 = Self::calculate_hash_128(&data);
-
-        let asset_index = if let Some(&idx) = self.dedupe_map.get(&hash_128) {
-            idx
-        } else {
-            let alignment_bytes = 1u64 << self.guard_value;
-            let threshold_bytes = 1u64 << self.ream_value;
-
-            let variable_align = self.header_flags & BBF_VARIABLE_REAM_SIZE_FLAG != 0;
-
-            let actual_alignment = if variable_align && (data.len() as u64) < threshold_bytes {
-                8
-            } else {
-                alignment_bytes
-            };
-
-            self.align_padding(actual_alignment)?;
-
-            let media_type = MediaType::from_extension(
+        self.add_page_bytes(
+            &data,
+            MediaType::from_extension(
                 image_path
                     .as_ref()
                     .extension()
                     .and_then(|s| s.to_str())
                     .unwrap_or(""),
-            );
-
-            let asset = AssetEntry {
-                file_offset: self.current_offset,
-                asset_hash: [hash_128 as u64, (hash_128 >> 64) as u64],
-                file_size: data.len() as u64,
-                flags: asset_flags,
-                reserved_value: 0,
-                media_type: media_type as u8,
-                reserved: [0; 9],
-            };
-
-            self.writer.write_all(&data)?;
-            self.current_offset += data.len() as u64;
-
-            let idx = self.assets.len() as u64;
-            self.assets.push(asset);
-            self.dedupe_map.insert(hash_128, idx);
-            idx
-        };
-
-        self.pages.push(PageEntry {
-            asset_index,
-            flags: page_flags,
-            reserved: [0; 4],
-        });
-
-        Ok(())
+            ),
+            page_flags,
+            asset_flags,
+        )
     }
 
     /// adds a page directly from memory bytes
-    ///
-    /// # Arguments
-    ///
-    /// * `data` - the raw image bytes
-    /// * `media_type` - the image format type
-    /// * `page_flags` - flags for the page entry
-    /// * `asset_flags` - flags for the asset entry
-    ///
-    /// # Returns
-    ///
-    /// `Ok(())` on success
-    ///
-    /// # Errors
-    ///
-    /// returns an error if writing to file fails or arithmetic operations overflow
     #[macroni_n_cheese::mathinator2000]
     pub fn add_page_bytes(
         &mut self,
@@ -592,17 +571,61 @@ impl BbfBuilder {
         page_flags: u32,
         asset_flags: u32,
     ) -> Result<()> {
-        let hash_128 = Self::calculate_hash_128(data);
+        self.add_page_bytes_processed(
+            data,
+            media_type,
+            page_flags,
+            asset_flags,
+            &ImageProcessingOptions {
+                target_width: None,
+                compression: None,
+            },
+        )
+    }
+
+    /// adds a page from a file path with processing options (resize/compression)
+    #[macroni_n_cheese::mathinator2000]
+    pub fn add_page_processed<P: AsRef<Path>>(
+        &mut self,
+        image_path: P,
+        page_flags: u32,
+        asset_flags: u32,
+        options: &ImageProcessingOptions,
+    ) -> Result<()> {
+        let data = std::fs::read(image_path.as_ref())?;
+        let media_type = MediaType::from_extension(
+            image_path
+                .as_ref()
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or(""),
+        );
+        self.add_page_bytes_processed(&data, media_type, page_flags, asset_flags, options)
+    }
+
+    /// adds a page directly from memory bytes with processing options (resize/compression)
+    #[macroni_n_cheese::mathinator2000]
+    pub fn add_page_bytes_processed(
+        &mut self,
+        original_data: &[u8],
+        fallback_media_type: MediaType,
+        page_flags: u32,
+        asset_flags: u32,
+        options: &ImageProcessingOptions,
+    ) -> Result<()> {
+        let hash_128 = Self::calculate_hash_128(original_data);
 
         let asset_index = if let Some(&idx) = self.dedupe_map.get(&hash_128) {
             idx
         } else {
+            let (processed_data, media_type) = self.process_and_resize_image(original_data, options, fallback_media_type)?;
+            
             let alignment_bytes = 1u64 << self.guard_value;
             let threshold_bytes = 1u64 << self.ream_value;
 
             let variable_align = self.header_flags & BBF_VARIABLE_REAM_SIZE_FLAG != 0;
 
-            let actual_alignment = if variable_align && (data.len() as u64) < threshold_bytes {
+            let actual_alignment = if variable_align && (processed_data.len() as u64) < threshold_bytes {
                 8
             } else {
                 alignment_bytes
@@ -613,16 +636,16 @@ impl BbfBuilder {
             let asset = AssetEntry {
                 file_offset: self.current_offset,
                 asset_hash: [hash_128 as u64, (hash_128 >> 64) as u64],
-                file_size: data.len() as u64,
+                file_size: processed_data.len() as u64,
                 flags: asset_flags,
                 reserved_value: 0,
                 media_type: media_type as u8,
                 reserved: [0; 9],
             };
 
-            self.writer.write_all(data)?;
+            self.writer.write_all(&processed_data)?;
             self.current_offset = self.current_offset
-                .checked_add(data.len() as u64)
+                .checked_add(processed_data.len() as u64)
                 .ok_or_else(|| BbfError::IntegerOverflow {
                     description: "asset offset calculation overflow".into(),
                 })?;
@@ -640,6 +663,161 @@ impl BbfBuilder {
         });
 
         Ok(())
+    }
+
+    /// processes, resizes (by width, maintaining aspect ratio), and/or compresses an image
+    fn process_and_resize_image(
+        &self,
+        original_bytes: &[u8],
+        options: &ImageProcessingOptions,
+        fallback_media_type: MediaType,
+    ) -> Result<(Vec<u8>, MediaType)> {
+        use image::ImageFormat;
+
+        // If neither resize nor compression is requested, just return the original bytes
+        // and guess their media type, falling back to fallback_media_type.
+        if options.target_width.is_none() && options.compression.is_none() {
+            let format_res = image::guess_format(original_bytes);
+            let media_type = match format_res {
+                Ok(format) => match format {
+                    ImageFormat::Jpeg => MediaType::Jpg,
+                    ImageFormat::Png => MediaType::Png,
+                    ImageFormat::WebP => MediaType::Webp,
+                    ImageFormat::Bmp => MediaType::Bmp,
+                    ImageFormat::Gif => MediaType::Gif,
+                    ImageFormat::Tiff => MediaType::Tiff,
+                    ImageFormat::Avif => MediaType::Avif,
+                    _ => fallback_media_type,
+                },
+                Err(_) => fallback_media_type,
+            };
+            return Ok((original_bytes.to_vec(), media_type));
+        }
+
+        // 1. Decode original image bytes to raw RGBA8 pixels
+        let format = image::guess_format(original_bytes).map_err(|e| BbfError::Other {
+            message: format!("Failed to guess image format: {}", e),
+        })?;
+        let dyn_img = image::load_from_memory(original_bytes).map_err(|e| BbfError::Other {
+            message: format!("Failed to decode image: {}", e),
+        })?;
+        let (width, height) = dyn_img.dimensions();
+
+        // 2. Perform resize if target_width is requested
+        let (resized_pixels, new_width, new_height) = if let Some(target_w) = options.target_width {
+            // Resize proportionally by width
+            let scale_factor = target_w as f64 / width as f64;
+            let target_h = (height as f64 * scale_factor).round() as u32;
+
+            let src_img = fast_image_resize::Image::from_vec_u8(
+                std::num::NonZeroU32::new(width).ok_or_else(|| BbfError::Other {
+                    message: "Invalid original image width".into(),
+                })?,
+                std::num::NonZeroU32::new(height).ok_or_else(|| BbfError::Other {
+                    message: "Invalid original image height".into(),
+                })?,
+                dyn_img.to_rgba8().into_raw(),
+                fast_image_resize::PixelType::U8x4,
+            ).map_err(|e| BbfError::Other {
+                message: format!("Failed to create source image view: {}", e),
+            })?;
+
+            let mut dst_img = fast_image_resize::Image::new(
+                std::num::NonZeroU32::new(target_w).ok_or_else(|| BbfError::Other {
+                    message: "Invalid target image width".into(),
+                })?,
+                std::num::NonZeroU32::new(target_h).ok_or_else(|| BbfError::Other {
+                    message: "Invalid target image height".into(),
+                })?,
+                src_img.pixel_type(),
+            );
+
+            // Resizer with Lanczos3
+            let mut resizer = fast_image_resize::Resizer::new(
+                fast_image_resize::ResizeAlg::Convolution(fast_image_resize::FilterType::Lanczos3),
+            );
+            resizer
+                .resize(&src_img.view(), &mut dst_img.view_mut())
+                .map_err(|e| BbfError::Other {
+                    message: format!("Image resize operation failed: {}", e),
+                })?;
+
+            (dst_img.into_vec(), target_w, target_h)
+        } else {
+            // No resize requested, keep original pixels as RGBA8
+            (dyn_img.to_rgba8().into_raw(), width, height)
+        };
+
+        // 3. Compress / Encode the image
+        // First determine target format and quality
+        let (target_format, quality) = match options.compression {
+            Some(comp) => (comp.format, comp.quality),
+            None => {
+                // If compression is None, preserve the original format
+                let target_fmt = match format {
+                    ImageFormat::Jpeg => OutputFormat::Jpeg,
+                    ImageFormat::WebP => OutputFormat::Webp,
+                    ImageFormat::Png => OutputFormat::Png,
+                    _ => OutputFormat::Webp,
+                };
+                (target_fmt, 100)
+            }
+        };
+
+        match target_format {
+            OutputFormat::Jpeg => {
+                // Encode using MozJPEG (RGB format)
+                // Convert RGBA8 to RGB8 first
+                let cap = (new_width as usize)
+                    .checked_mul(new_height as usize)
+                    .and_then(|c| c.checked_mul(3))
+                    .ok_or_else(|| BbfError::IntegerOverflow {
+                        description: "rgb buffer size calculation overflow".into(),
+                    })?;
+                let mut rgb_pixels = Vec::with_capacity(cap);
+                for chunk in resized_pixels.chunks_exact(4) {
+                    rgb_pixels.push(chunk[0]);
+                    rgb_pixels.push(chunk[1]);
+                    rgb_pixels.push(chunk[2]);
+                }
+
+                let jpeg_bytes = std::panic::catch_unwind(|| {
+                    let mut comp = mozjpeg::Compress::new(mozjpeg::ColorSpace::JCS_RGB);
+                    comp.set_size(new_width as usize, new_height as usize);
+                    comp.set_quality(quality as f32);
+                    let mut comp_writer = comp.start_compress(Vec::new()).ok()?;
+                    comp_writer.write_scanlines(&rgb_pixels).ok()?;
+                    comp_writer.finish().ok()
+                });
+
+                let data = jpeg_bytes
+                    .map_err(|_| BbfError::Other {
+                        message: "MozJPEG encoding failed inside catch_unwind panic handler".into(),
+                    })?
+                    .ok_or_else(|| BbfError::Other {
+                        message: "MozJPEG writer failed to output compressed bytes".into(),
+                    })?;
+
+                Ok((data, MediaType::Jpg))
+            }
+            OutputFormat::Webp => {
+                // Encode using WebP (RGB or RGBA format depending on transparency)
+                let encoder = webp::Encoder::from_rgba(&resized_pixels, new_width, new_height);
+                let webp_memory = encoder.encode(quality as f32);
+                Ok((webp_memory.to_vec(), MediaType::Webp))
+            }
+            OutputFormat::Png => {
+                // Encode using default PNG encoder from crate `image`
+                let mut png_bytes = Vec::new();
+                let encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+                use image::ImageEncoder;
+                encoder.write_image(&resized_pixels, new_width, new_height, image::ExtendedColorType::Rgba8)
+                    .map_err(|e| BbfError::Other {
+                        message: format!("PNG encoding failed: {}", e),
+                    })?;
+                Ok((png_bytes, MediaType::Png))
+            }
+        }
     }
 
     /// defragments (packs) a BBF file, copying only referenced assets to reclaim deleted space
@@ -1151,6 +1329,116 @@ mod tests {
             assert!(start_idx == 1);
 
             assert!(reader.verify_integrity().unwrap());
+        }
+    }
+
+    fn create_valid_test_image(width: u32, height: u32, format: image::ImageFormat) -> NamedTempFile {
+        use image::{ImageBuffer, Rgba};
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(width, height);
+        let temp = NamedTempFile::new().unwrap();
+        let extension = match format {
+            image::ImageFormat::Png => "png",
+            image::ImageFormat::Jpeg => "jpg",
+            image::ImageFormat::WebP => "webp",
+            _ => "png",
+        };
+        let path = temp.path().with_extension(extension);
+        img.save_with_format(&path, format).unwrap();
+        NamedTempFile::from_parts(temp.into_parts().0, TempPath::from_path(path))
+    }
+
+    #[test]
+    fn test_builder_image_processing() {
+        let temp_output = NamedTempFile::new().unwrap();
+        let original_image = create_valid_test_image(100, 100, image::ImageFormat::Png);
+
+        // 1. Build a BBF with image processing: resize to width 50, compress to Webp (quality 80)
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
+            let options = ImageProcessingOptions {
+                target_width: Some(50),
+                compression: Some(CompressionOptions {
+                    format: OutputFormat::Webp,
+                    quality: 80,
+                }),
+            };
+            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder.finalize().unwrap();
+        }
+
+        // 2. Read back and verify that the stored asset is indeed a WebP image with width 50
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            assert!(reader.page_count() == 1);
+            assert!(reader.asset_count() == 1);
+
+            let assets = reader.assets().unwrap();
+            let asset = &assets[0];
+
+            // Verify media type is Webp
+            assert!(asset.media_type == MediaType::Webp as u8);
+
+            // Read the asset bytes and decode to check dimensions
+            let data = reader.get_asset_data(asset).unwrap();
+            let img = image::load_from_memory(data).unwrap();
+            
+            // Should be 50x50 because original was 100x100 resized proportionally by width to 50
+            assert!(img.width() == 50);
+            assert!(img.height() == 50);
+        }
+    }
+
+    #[test]
+    fn test_builder_image_processing_variations() {
+        let temp_output = NamedTempFile::new().unwrap();
+        let original_image = create_valid_test_image(100, 100, image::ImageFormat::Png);
+
+        // Variation 1: Only Resize (no compression, preserves original format/PNG)
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output.path()).unwrap();
+            let options = ImageProcessingOptions {
+                target_width: Some(60),
+                compression: None,
+            };
+            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder.finalize().unwrap();
+        }
+
+        {
+            let reader = BbfReader::open(temp_output.path()).unwrap();
+            let assets = reader.assets().unwrap();
+            assert!(assets[0].media_type == MediaType::Png as u8);
+
+            let data = reader.get_asset_data(&assets[0]).unwrap();
+            let img = image::load_from_memory(data).unwrap();
+            assert!(img.width() == 60);
+            assert!(img.height() == 60);
+        }
+
+        // Variation 2: Only Compress (no resize, target Jpeg quality 75)
+        let temp_output2 = NamedTempFile::new().unwrap();
+        {
+            let mut builder = BbfBuilder::with_defaults(temp_output2.path()).unwrap();
+            let options = ImageProcessingOptions {
+                target_width: None,
+                compression: Some(CompressionOptions {
+                    format: OutputFormat::Jpeg,
+                    quality: 75,
+                }),
+            };
+            builder.add_page_processed(original_image.path(), 0, 0, &options).unwrap();
+            builder.finalize().unwrap();
+        }
+
+        {
+            let reader = BbfReader::open(temp_output2.path()).unwrap();
+            let assets = reader.assets().unwrap();
+            assert!(assets[0].media_type == MediaType::Jpg as u8);
+
+            let data = reader.get_asset_data(&assets[0]).unwrap();
+            let img = image::load_from_memory(data).unwrap();
+            assert!(img.width() == 100);
+            assert!(img.height() == 100);
         }
     }
 

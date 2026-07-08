@@ -21,6 +21,10 @@ memmap2 = "0.9.9"
 rayon = "1.11.0"
 thiserror = "2.0.18"
 xxhash-rust = { version = "0.8.15", features = ["xxh3", "xxh32", "xxh64"] }
+fast_image_resize = "3.0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+mozjpeg = "0.10.0"
+webp = "0.3.0"
 
 [lints.clippy]
 missing_const_for_fn = "warn"
