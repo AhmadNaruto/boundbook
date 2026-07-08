@@ -545,6 +545,80 @@ impl BbfReader {
     pub fn raw_data(&self) -> &[u8] {
         &self.mmap
     }
+
+    /// Extracts a basic summary from a BBF file quickly
+    ///
+    /// # Errors
+    ///
+    /// returns an error if the file cannot be opened or parsed
+    pub fn summarize<P: AsRef<Path>>(path: P) -> Result<BbfSummary> {
+        let reader = Self::open(&path)?;
+        let mut title = None;
+        let mut author = None;
+
+        if let Ok(meta) = reader.metadata() {
+            for m in meta {
+                if let Ok(key) = reader.get_string(m.key_offset) {
+                    match key {
+                        "title" => {
+                            title = reader.get_string(m.value_offset).ok().map(String::from);
+                        }
+                        "author" => {
+                            author = reader.get_string(m.value_offset).ok().map(String::from);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        Ok(BbfSummary {
+            file_path: path.as_ref().to_string_lossy().into_owned(),
+            page_count: reader.page_count(),
+            section_count: reader.footer().section_count,
+            title,
+            author,
+        })
+    }
+
+    /// Scans a directory for .bbf files and extracts summaries in parallel using Rayon
+    ///
+    /// # Errors
+    ///
+    /// returns an error if reading the directory fails
+    pub fn scan_directory<P: AsRef<Path>>(dir_path: P) -> Result<Vec<BbfSummary>> {
+        let dir = std::fs::read_dir(dir_path)?;
+        let paths: Vec<_> = dir
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file() && path.extension().and_then(|ext| ext.to_str()) == Some("bbf")
+            })
+            .collect();
+
+        // Process files in parallel using Rayon
+        let summaries: Vec<BbfSummary> = paths
+            .par_iter()
+            .filter_map(|path| Self::summarize(path).ok())
+            .collect();
+
+        Ok(summaries)
+    }
+}
+
+/// basic summary information extracted from a BBF file's metadata and footer
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BbfSummary {
+    /// path to the BBF file
+    pub file_path: String,
+    /// total page count
+    pub page_count: u64,
+    /// total sections/chapters count
+    pub section_count: u64,
+    /// title of the book/chapter (from metadata key "title")
+    pub title: Option<String>,
+    /// author of the book/chapter (from metadata key "author")
+    pub author: Option<String>,
 }
 
 #[cfg(test)]
@@ -841,5 +915,57 @@ mod tests {
         assert!(unsafe { read_unaligned(footer.page_count) } == 1);
         assert!(unsafe { read_unaligned(footer.section_count) } == 1);
         assert!(unsafe { read_unaligned(footer.meta_count) } == 1);
+    }
+
+    #[test]
+    fn test_summarize_and_scan_directory() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let test_image = NamedTempFile::new().unwrap();
+        test_image.as_file().write_all(&[1u8; 128]).unwrap();
+
+        // Create 2 BBF files in the temp directory
+        let bbf_path1 = temp_dir.path().join("book1.bbf");
+        let bbf_path2 = temp_dir.path().join("book2.bbf");
+
+        {
+            let mut builder1 = BbfBuilder::with_defaults(&bbf_path1).unwrap();
+            builder1.add_page(test_image.path(), 0, 0).unwrap();
+            builder1.add_metadata("title", "Manga Vol 1", None);
+            builder1.add_metadata("author", "Eiichiro Oda", None);
+            builder1.finalize().unwrap();
+        }
+
+        {
+            let mut builder2 = BbfBuilder::with_defaults(&bbf_path2).unwrap();
+            builder2.add_page(test_image.path(), 0, 0).unwrap();
+            builder2.add_metadata("title", "Manga Vol 2", None);
+            builder2.add_metadata("author", "Kubo Tite", None);
+            builder2.add_section("Chapter 1", 0, None);
+            builder2.finalize().unwrap();
+        }
+
+        // Test BbfReader::summarize
+        let summary1 = BbfReader::summarize(&bbf_path1).unwrap();
+        assert!(summary1.title.as_deref() == Some("Manga Vol 1"));
+        assert!(summary1.author.as_deref() == Some("Eiichiro Oda"));
+        assert!(summary1.page_count == 1);
+        assert!(summary1.section_count == 0);
+
+        // Test BbfReader::scan_directory
+        let summaries = BbfReader::scan_directory(temp_dir.path()).unwrap();
+        assert!(summaries.len() == 2);
+
+        let mut s_list = summaries;
+        s_list.sort_by(|a, b| a.title.cmp(&b.title));
+
+        assert!(s_list[0].title.as_deref() == Some("Manga Vol 1"));
+        assert!(s_list[0].author.as_deref() == Some("Eiichiro Oda"));
+        assert!(s_list[0].page_count == 1);
+        assert!(s_list[0].section_count == 0);
+
+        assert!(s_list[1].title.as_deref() == Some("Manga Vol 2"));
+        assert!(s_list[1].author.as_deref() == Some("Kubo Tite"));
+        assert!(s_list[1].page_count == 1);
+        assert!(s_list[1].section_count == 1);
     }
 }

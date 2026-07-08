@@ -7,7 +7,7 @@ mod reader;
 pub use {
     builder::{BbfBuilder, CompressionOptions, ImageProcessingOptions, OutputFormat},
     error::{BbfError, Result},
-    reader::BbfReader,
+    reader::{BbfReader, BbfSummary},
 };
 
 pub mod types {
